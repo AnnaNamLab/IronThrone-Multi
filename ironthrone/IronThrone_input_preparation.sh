@@ -39,7 +39,7 @@ show_help() {
 
 # Default values
 OUTPUT_DIR="."
-NUM_JOBS=4
+NUM_JOBS=2
 SUFFIX=".config"
 PREFIX=""
 N_SUBSET=10
