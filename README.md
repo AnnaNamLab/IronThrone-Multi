@@ -141,8 +141,8 @@ By default, the output directory (`<ID>_Results`) is created in the current dire
      	│   │   │   └── <TARGET2>_R2_001.fastq
      	│   │   └── ...
         └── target_fastqs_r2/    # Ignore this folder
-     		│   ├── <TARGET1>_R2_001.fastq
-     		│   ├── <TARGET2>_R2_001.fastq
+            │   ├── <TARGET1>_R2_001.fastq
+     	    │   ├── <TARGET2>_R2_001.fastq
             └── ...
     ```
     
