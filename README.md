@@ -130,19 +130,19 @@ By default, the output directory (`<ID>_Results`) is created in the current dire
     │
     └── processed_input/    # Directory containing processed input files for IronThrone
       	├── <PREFIX>ironethrone_params.csv    # csv file containing the parameters to be used in running IronThrone
-     	│   ├── <ID>_R1.fastq    # Concatenated Fastq file
-     	│   ├── <ID>_R2.fastq    # if only single pair of fastq files was given, this would be just a copy of it
-     	│   ├── R1_R2_pairs/    # Fastq files (shuffled,) subsetted for each target (corresponding to a config file)
-     	│   │   ├── <TARGET1>/
-     	│   │   │   ├── <TARGET1>_R1_001.fastq
-     	│   │   │   ├── <TARGET1>_R2_001.fastq
-     	│   │   ├── <TARGET2>/
-     	│   │   │   ├── <TARGET2>_R1_001.fastq
-     	│   │   │   └── <TARGET2>_R2_001.fastq
-     	│   │   └── ...
+ 		├── <ID>_R1.fastq    # Concatenated Fastq file
+ 		├── <ID>_R2.fastq    # if only single pair of fastq files was given, this would be just a copy of it
+ 		├── R1_R2_pairs/    # Fastq files (shuffled,) subsetted for each target (corresponding to a config file)
+ 		│   ├── <TARGET1>/
+ 		│   │   ├── <TARGET1>_R1_001.fastq
+ 		│   │   ├── <TARGET1>_R2_001.fastq
+ 		│   ├── <TARGET2>/
+ 		│   │   ├── <TARGET2>_R1_001.fastq
+ 		│   │   └── <TARGET2>_R2_001.fastq
+ 		│   └── ...
         └── target_fastqs_r2/    # Ignore this folder
-            │   ├── <TARGET1>_R2_001.fastq
-     	    │   ├── <TARGET2>_R2_001.fastq
+ 		    ├── <TARGET1>_R2_001.fastq
+ 		    ├── <TARGET2>_R2_001.fastq
             └── ...
     ```
     
