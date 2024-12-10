@@ -99,7 +99,7 @@ process_file() {
     CONCATENATED_SEQUENCE="${LINE1}${LINE3}${LINE2}"
 
     # Save the result from the seqkit grep command
-    seqkit grep --by-seq --max-mismatch 10 -j 16 --pattern "$CONCATENATED_SEQUENCE" "$fastq_r2" > "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001.fastq"
+    seqkit grep --by-seq --max-mismatch 10 -j 8 --pattern "$CONCATENATED_SEQUENCE" "$fastq_r2" > "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001.fastq"
     TARGET_SUBSET_N_LINES=$(wc -l < "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001.fastq")
 
     # Calculate the number of reads
@@ -114,7 +114,7 @@ process_file() {
     mkdir -p "$output_dir/R1_R2_pairs/${TARGET_NAME}"
     seqkit pair -1 "$fastq_r1" -2 "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001.fastq" \
         --out-dir "$output_dir/R1_R2_pairs/${TARGET_NAME}" \
-        -j 16
+        -j 8
     mv "${output_dir}/R1_R2_pairs/${TARGET_NAME}/$(basename "$fastq_r1")" "${output_dir}/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R1_001.fastq"
 
     # Append the result to the output file
