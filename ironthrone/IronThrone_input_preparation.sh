@@ -126,19 +126,7 @@ export -f process_file
 # Initialize the output file (no header)
 > "${OUTPUT_DIR}/${OUTPUT_FILE}"
 
-# Function to limit the number of concurrent jobs
-limit_jobs() {
-    while [ "$(jobs | wc -l)" -ge "$NUM_JOBS" ]; do
-        sleep 30
-    done
-}
-
-# Run the loop with limited parallel jobs
-for file in "${CONFIG_FILES[@]}"; do
-    limit_jobs
-    process_file "$file" "$FASTQ_R2" "$FASTQ_R1" "$OUTPUT_FILE" "$OUTPUT_DIR" "$PREFIX" "$SUFFIX" &
-done
-
-wait
+# Run the loop with parallel command
+parallel -j "$NUM_JOBS" process_file ::: "${CONFIG_FILES[@]}" ::: "$FASTQ_R2" ::: "$FASTQ_R1" ::: "$OUTPUT_FILE" ::: "$OUTPUT_DIR" ::: "$PREFIX" ::: "$SUFFIX"
 
 echo "Output written to ${OUTPUT_DIR}/${OUTPUT_FILE}"
