@@ -131,7 +131,7 @@ bash ${IRONTHRONE_DIR}/IronThrone_input_preparation.sh \
     --suffix $SUFFIX \
     -o $OUTDIR/processed_input \
     --n_subset ${ironthrone_args[n_subset]:-10} \
-    -j 4 \
+    -j 2 \
     "${CONFIG_FILES[@]}"
 
 
