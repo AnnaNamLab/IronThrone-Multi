@@ -155,4 +155,4 @@ The merged output file (`<TARGET>.summTable.concat.umi.collapsed.txt`)  is a tab
 - Number of UMIs supporting each genotype (`WT.calls`, `MUT.calls`, `amb.calls`)
 - Example Output
     
-    ![image.png](IronThrone%20Multi%20158e3f3867578078a6dfdadcf497942d/image.png)
+    ![image.png](example_result.png)
