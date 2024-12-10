@@ -1,7 +1,7 @@
 #!/bin/bash
 
 set -e
-# === This script runs ironthrone using input parameters csv file (v2.0 - 241210) === #
+# === This script runs ironthrone using input parameters csv file (v2.1 - 241210) === #
 
 # Function to display help message
 show_help() {
@@ -159,4 +159,12 @@ while IFS=',' read -r TARGET_NAME TARGET_TOTAL_N_LINES TARGET_N_READS TARGET_LIN
         --ironthrone_dir $IRONTHRONE_DIR --shuffle-fastq
     echo "IroneThrone run finished for $TARGET_NAME - $SUFFIX"
 
+    # Remove unnecessary output files
+    rm -r ${OUTDIR}/${TARGET_NAME}/ironthrone_output
+    rm -r ${OUTDIR}/${TARGET_NAME}/logs
+    rm -r ${OUTDIR}/${TARGET_NAME}/preprocessing_fastqs
+    rm -r ${OUTDIR}/${TARGET_NAME}/split_fastq
+
 done < $OUTDIR/processed_input/${PREFIX}ironethrone_params.csv
+
+rm -r ${OUTDIR}/processed_input/target_fastqs_r2
