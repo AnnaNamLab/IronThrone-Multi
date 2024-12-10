@@ -10,6 +10,9 @@ For more information, refer to the original repository:  https://github.com/dan-
 
 </aside>
 
+## Requirements
+- [seqkit](https://bioinf.shenwei.me/seqkit/) needs to be installed
+
 ## Steps Overview
 
 1. Concatenate fastq files if there are multiple lanes (for R1 & R2)
