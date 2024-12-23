@@ -107,24 +107,6 @@ By default, the output directory (`<ID>_Results`) is created in the current dire
     ```
     FRP9_GEN_Results/
     ├── <TARGET1>/
-    │ 	├── ironthrone_output    # Individual raw output files from the original IronThrone-GoT (For each subsetted fastq file of <TARGET1>
-    │ 	│   ├── 0000
-    │ 	│   │   └── <TARGET1>.summTable.txt
-    │ 	│   ├── 0001
-    │ 	│   │   └── <TARGET1>.summTable.txt
-    │ 	│   └── ...
-    │ 	│       └── ...
-    │ 	├── logs    # Not important intermediate files
-    │ 	│   └── parallel_commands.txt
-    │ 	├── preprocessing_fastqs    # Not Important intermediate files
-    │ 	│   ├── combined.fastq
-    │ 	│   ├── combined_shuffled.fastq
-    │ 	│   ├── shuffled.R1.fastq
-    │ 	│   └── shuffled.R2.fastq
-    │ 	├── split_fastq    # Not Important intermediate files
-    │ 	│   ├── split.R10000.fastq
-    │ 	│   ├── split.R10001.fastq
-    │ 	│   └── ...
     │ 	├── <TARGET1>.summTable.concat.txt
     │ 	└── **<TARGET1>.summTable.concat.umi_collapsed.txt**    # This is the final merged output for TARGET1
     ├── <TARGET2>/
@@ -143,11 +125,7 @@ By default, the output directory (`<ID>_Results`) is created in the current dire
  		│   │   ├── <TARGET2>_R1_001.fastq
  		│   │   └── <TARGET2>_R2_001.fastq
  		│   └── ...
- 		└── target_fastqs_r2/    # Ignore this folder
- 		    ├── <TARGET1>_R2_001.fastq
- 		    ├── <TARGET2>_R2_001.fastq
- 		    └── ...
-    ```
+     ```
     
 
 The merged output file (`<TARGET>.summTable.concat.umi.collapsed.txt`)  is a table where each row is a cell, and for cell, it contains:
