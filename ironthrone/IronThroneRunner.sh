@@ -263,6 +263,7 @@ if [ "$shuffle_fastq" = 1 ]; then
     shuffle_fastq_files
 fi
 split_fastq_files
+echo "IronThrone for ${sample}..."
 run_ironthrone_parallel
 
 # Run final concatenation

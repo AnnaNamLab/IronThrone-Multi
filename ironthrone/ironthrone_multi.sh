@@ -5,7 +5,7 @@ set -e
 
 # Function to display help message
 show_help() {
-    echo "Usage: $0 --id <ID> --params <PARAMS_FILE> [-o|--outdir <OUTPUT_DIR>] [--iron_throne_dir <IRONTHRONE_DIR>]"
+    echo "Usage: $0 --id <ID> --params <PARAMS_FILE> [-o|--outdir <OUTPUT_DIR>] [--iron_throne_dir <IRONTHRONE_DIR>] [--skip-input-prep]"
     echo ""
     echo "Options (Required):"
     echo "  --id                    ID for the run"
@@ -14,6 +14,7 @@ show_help() {
     echo "Options (Optional):"
     echo "  -o, --outdir            Output directory (default: <ID>_Results)"
     echo "  --iron_throne_dir       Directory containing IronThrone scripts (default: ./ironthrone)"
+    echo "  --skip-input-prep       Skip the input preparation step"
     echo "  --help                  Show this help message and exit"
     echo ""
     echo "This script runs the IronThrone pipeline using the specified parameters file."
@@ -38,7 +39,8 @@ show_help() {
 }
 
 # Set default values
-IRONTHRONE_DIR="./ironthrone"
+IRONTHRONE_DIR="$(dirname $(readlink -f $0))"
+SKIP_INPUT_PREP=false
 
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -46,6 +48,7 @@ while [[ "$#" -gt 0 ]]; do
         --params) PARAMS_FILE="$2"; shift ;;
         -o|--outdir) OUTDIR="$2"; shift ;;
         --iron_throne_dir) IRONTHRONE_DIR="$2"; shift ;;
+        --skip-input-prep) SKIP_INPUT_PREP=true ;;
         --help) show_help; exit 0 ;;
         *) echo "Unknown option: $1"; show_help; exit 1 ;;
     esac
@@ -100,40 +103,56 @@ MMTCH=${ironthrone_args[mmtch]:-0.2}
 DUPCUT=${ironthrone_args[dupcut]:-2}
 PCT_READ_THRESHOLD=${ironthrone_args[pct_read_threshold]:-0.75}
 JOBS=${ironthrone_args[jobs]:-4}
+THREADS_IRONTHRONE=${ironthrone_args[threads_ironthrone]:-8}
 
 
-# 1. Concatenates multiple FASTQ files into a single FASTQ file or copies the single FASTQ file
-mkdir -p $OUTDIR/processed_input
-if [ ${#R1_FASTQ_FILES[@]} -gt 1 ]; then
-    echo "Concatenating R1 FASTQ files..."
-    bash ${IRONTHRONE_DIR}/concat_fastq.sh -o $OUTDIR/processed_input/${ID}_R1.fastq "${R1_FASTQ_FILES[@]}"
-elif [ ${#R1_FASTQ_FILES[@]} -eq 1 ]; then
-    echo "Copying single R1 FASTQ file..."
-    cp "${R1_FASTQ_FILES[0]}" $OUTDIR/processed_input/${ID}_R1.fastq
+if [ "$SKIP_INPUT_PREP" = false ]; then
+    # 1. Concatenates multiple FASTQ files into a single FASTQ file or copies the single FASTQ file
+    mkdir -p $OUTDIR/processed_input
+    
+    # Check if first R1 file is gzipped to determine extension
+    if [[ "${R1_FASTQ_FILES[0]}" == *.gz ]]; then
+        R1_EXT=".fastq.gz"
+    else
+        R1_EXT=".fastq"
+    fi
+    if [ ${#R1_FASTQ_FILES[@]} -gt 1 ]; then
+        echo "Concatenating R1 FASTQ files..."
+        cat "${R1_FASTQ_FILES[@]}" > $OUTDIR/processed_input/${ID}_R1${R1_EXT}
+    elif [ ${#R1_FASTQ_FILES[@]} -eq 1 ]; then
+        echo "Copying single R1 FASTQ file..."
+        cp "${R1_FASTQ_FILES[0]}" $OUTDIR/processed_input/${ID}_R1${R1_EXT}
+    fi
+
+    # Check if first R2 file is gzipped to determine extension
+    if [[ "${R2_FASTQ_FILES[0]}" == *.gz ]]; then
+        R2_EXT=".fastq.gz"
+    else
+        R2_EXT=".fastq"
+    fi
+    if [ ${#R2_FASTQ_FILES[@]} -gt 1 ]; then
+        echo "Concatenating R2 FASTQ files..."
+        cat "${R2_FASTQ_FILES[@]}" > $OUTDIR/processed_input/${ID}_R2${R2_EXT}
+    elif [ ${#R2_FASTQ_FILES[@]} -eq 1 ]; then
+        echo "Copying single R2 FASTQ file..."
+        cp "${R2_FASTQ_FILES[0]}" $OUTDIR/processed_input/${ID}_R2${R2_EXT}
+    fi
+
+    # Update the input preparation command with dynamic extensions
+    echo "Processing config files to get parameter values for IronThrone..."
+    bash ${IRONTHRONE_DIR}/IronThrone_input_preparation.sh \
+        --fastq-r1 $OUTDIR/processed_input/${ID}_R1${R1_EXT} \
+        --fastq-r2 $OUTDIR/processed_input/${ID}_R2${R2_EXT} \
+        --prefix $PREFIX \
+        --suffix $SUFFIX \
+        -o $OUTDIR/processed_input \
+        --n_subset ${ironthrone_args[n_subset]:-10} \
+        -j 4 \
+        --ironthrone-dir $IRONTHRONE_DIR \
+        "${CONFIG_FILES[@]}"
+else
+    echo "Skipping input preparation step..."
 fi
-
-if [ ${#R2_FASTQ_FILES[@]} -gt 1 ]; then
-    echo "Concatenating R2 FASTQ files..."
-    bash ${IRONTHRONE_DIR}/concat_fastq.sh -o $OUTDIR/processed_input/${ID}_R2.fastq "${R2_FASTQ_FILES[@]}"
-elif [ ${#R2_FASTQ_FILES[@]} -eq 1 ]; then
-    echo "Copying single R2 FASTQ file..."
-    cp "${R2_FASTQ_FILES[0]}" $OUTDIR/processed_input/${ID}_R2.fastq
-fi
-
-
-# 2. Processes config files to create CSV file for IroneThrone 
-## (containing the target name, number of lines, number of reads, target line).
-echo "Processing config files to get parameter values for IronThrone..."
-bash ${IRONTHRONE_DIR}/IronThrone_input_preparation.sh \
-    --fastq-r1 $OUTDIR/processed_input/${ID}_R1.fastq \
-    --fastq-r2 $OUTDIR/processed_input/${ID}_R2.fastq \
-    --prefix $PREFIX \
-    --suffix $SUFFIX \
-    -o $OUTDIR/processed_input \
-    --n_subset ${ironthrone_args[n_subset]:-10} \
-    -j 2 \
-    "${CONFIG_FILES[@]}"
-
 
 # 3. Run IronThrone for each target
 while IFS=',' read -r TARGET_NAME TARGET_TOTAL_N_LINES TARGET_N_READS TARGET_LINE CONFIG_FILE; do
@@ -153,7 +172,7 @@ while IFS=',' read -r TARGET_NAME TARGET_TOTAL_N_LINES TARGET_N_READS TARGET_LIN
         -c "$CONFIG_FILE" \
         --target_lines "$TARGET_LINE" --total_lines "$TARGET_TOTAL_N_LINES" \
         --sample ${TARGET_NAME} --log ${TARGET_NAME}.log \
-        --outdir ${OUTDIR}/${TARGET_NAME} --threads_ironthrone 8 --jobs $JOBS \
+        --outdir ${OUTDIR}/${TARGET_NAME} --threads_ironthrone $THREADS_IRONTHRONE --jobs $JOBS \
         --umilen ${UMILEN} --bclen ${BCLEN} --mmtch ${MMTCH} \
         --dupcut ${DUPCUT} --pct_read_threshold ${PCT_READ_THRESHOLD} \
         --ironthrone_dir $IRONTHRONE_DIR --shuffle-fastq

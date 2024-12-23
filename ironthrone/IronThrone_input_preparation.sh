@@ -15,12 +15,13 @@ show_help() {
     echo "  -f, --fastq-r2          Input FASTQ R2 file"
     echo "  -r, --fastq-r1          Input FASTQ R1 file"
     echo "  -o, --output-directory  Output directory for CSV and FASTQ files (DEFAULT: current directory)"
+    echo "  -i, --ironthrone-dir    Directory containing IronThrone scripts"
     echo "  -s, --suffix            Suffix of the config files (DEFAULT: .config)"
     echo "  -p, --prefix            Prefix of the config files (DEFAULT: No prefix)"
     echo "                          Config file name is expected to be in the format [PREFIX]<TARGET_NAME><SUFFIX> (e.g. FRPtest_PrimaryCells_DUSP2_Mut1_mutation.config)"
     echo "                          (e.g. FRPtest_PrimaryCells_DUSP2_Mut1_mutation.config -> FRPtest_PrimaryCells_)"
     echo "  -n, --n_subset          Number to subset the fastq in the ironthrone run (DEFAULT: 10)"
-    echo "  -j, --jobs              Number of parallel jobs (DEFAULT: 4)"
+    echo "  -j, --jobs              Number of parallel jobs (DEFAULT: 2)"
     echo "  --help                  Show this help message and exit"
     echo ""
     echo "This script processes config files specified as arguments."
@@ -43,6 +44,7 @@ NUM_JOBS=2
 SUFFIX=".config"
 PREFIX=""
 N_SUBSET=10
+IRONTHRONE_DIR="$(dirname $(readlink -f $0))"
 
 # Parse command line arguments
 while [[ "$#" -gt 0 ]]; do
@@ -54,6 +56,7 @@ while [[ "$#" -gt 0 ]]; do
         -p|--prefix) PREFIX="$2"; shift 2 ;;
         -n|--n_subset) N_SUBSET="$2"; shift 2 ;;
         -j|--jobs) NUM_JOBS="$2"; shift 2 ;;
+        -i|--ironthrone-dir) IRONTHRONE_DIR="$2"; shift 2 ;;
         --help) show_help; exit 0 ;;
         --) shift; CONFIG_FILES+=("$@"); break ;;
         -*) echo "Unknown option: $1"; show_help; exit 1 ;;
@@ -61,14 +64,45 @@ while [[ "$#" -gt 0 ]]; do
     esac
 done
 
-# Check if required arguments are provided
+# Check if required arguments are provided and validate files
 if [ -z "$FASTQ_R2" ] || [ -z "$FASTQ_R1" ] || [ ${#CONFIG_FILES[@]} -eq 0 ]; then
     echo "Error: FASTQ R2 file, FASTQ R1 file, and at least one config file are required."
     show_help
     exit 1
 fi
-OUTPUT_FILE="${PREFIX}ironethrone_params.csv"
 
+# Check if config files exist
+for config_file in "${CONFIG_FILES[@]}"; do
+    if [ ! -f "$config_file" ]; then
+        echo "Error: Config file '$config_file' does not exist."
+        exit 1
+    fi
+done
+
+# Check if FASTQ files exist and have matching compression state
+if [ ! -f "$FASTQ_R2" ] || [ ! -f "$FASTQ_R1" ]; then
+    echo "Error: FASTQ files do not exist."
+    exit 1
+fi
+
+# Check if both files have the same compression state
+is_r1_compressed=$([[ "$FASTQ_R1" =~ \.gz$ ]] && echo "true" || echo "false")
+is_r2_compressed=$([[ "$FASTQ_R2" =~ \.gz$ ]] && echo "true" || echo "false")
+
+if [ "$is_r1_compressed" != "$is_r2_compressed" ]; then
+    echo "Error: FASTQ files must have the same compression state (both .gz or both uncompressed)"
+    exit 1
+fi
+
+# Single variable for compression state
+is_compressed=$is_r1_compressed
+FASTQ_EXT=$($is_compressed && echo ".fastq.gz" || echo ".fastq")
+
+# Export variables needed by parallel processes
+export FASTQ_EXT
+export is_compressed
+
+OUTPUT_FILE="${PREFIX}ironethrone_params.csv"
 mkdir -p "$OUTPUT_DIR/target_fastqs_r2"
 
 # Function to process each file
@@ -80,8 +114,9 @@ process_file() {
     local output_dir="$5"
     local prefix="$6"
     local suffix="$7"
+    local ironthrone_dir="$8"
 
-    echo "Processing $file..."
+    echo "Processing $(basename $file)..."
     # Extract the target name from the file name
     TARGET_NAME=$(basename "$file" "$suffix")
     
@@ -98,27 +133,38 @@ process_file() {
     # Concatenate the sequences
     CONCATENATED_SEQUENCE="${LINE1}${LINE3}${LINE2}"
 
-    # Save the result from the seqkit grep command
-    seqkit grep --by-seq --max-mismatch 10 -j 8 --pattern "$CONCATENATED_SEQUENCE" "$fastq_r2" > "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001.fastq"
-    TARGET_SUBSET_N_LINES=$(wc -l < "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001.fastq")
+    # Remove existing output files if they exist
+    if [ -f "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001.fastq.gz" ]; then
+        rm "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001.fastq.gz"
+    fi
+    if [ -d "${output_dir}/R1_R2_pairs/${TARGET_NAME}" ]; then
+        rm -r "${output_dir}/R1_R2_pairs/${TARGET_NAME}"
+    fi
+    
+    echo "Subsetting for the target sequence in R2 FASTQ file..."
+    seqkit grep --by-seq --max-mismatch 10 \
+        --pattern "$CONCATENATED_SEQUENCE" \
+        "$fastq_r2" \
+        -o "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001${FASTQ_EXT}" \
+        -j 24
+
+    # Update line counting with single compression state
+    if $is_compressed; then
+        TARGET_SUBSET_N_LINES=$(zcat "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001${FASTQ_EXT}" | wc -l)
+    else
+        TARGET_SUBSET_N_LINES=$(wc -l < "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001${FASTQ_EXT}")
+    fi
 
     # Calculate the number of reads
     TARGET_N_READS=$((TARGET_SUBSET_N_LINES / 4))
 
-    # Calculate TARGET_LINE as TARGET_SUBSET_N_LINES divided by 5 and ensure it is a multiple of 4
+    # Calculate TARGET_LINE as TARGET_SUBSET_N_LINES divided by n_subset and ensure it is a multiple of 4
     ## ? Adding 3 ensures that when we divide by 4 and then multiply by 4, 
     ## ? we round up to the next multiple of 4 if TARGET_N_READS is not already a multiple of 4.
     TARGET_LINE=$(( ( (TARGET_SUBSET_N_LINES / $N_SUBSET + 3) / 4 ) * 4 ))
 
-    # Process the R1 FASTQ file
-    mkdir -p "$output_dir/R1_R2_pairs/${TARGET_NAME}"
-    seqkit pair -1 "$fastq_r1" -2 "${output_dir}/target_fastqs_r2/${TARGET_NAME}_R2_001.fastq" \
-        --out-dir "$output_dir/R1_R2_pairs/${TARGET_NAME}" \
-        -j 8
-    mv "${output_dir}/R1_R2_pairs/${TARGET_NAME}/$(basename "$fastq_r1")" "${output_dir}/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R1_001.fastq"
-
     # Append the result to the output file
-    echo "${TARGET_NAME},${TARGET_SUBSET_N_LINES},${TARGET_N_READS},${TARGET_LINE},${file}" >> "${output_dir}/${output_file}" #,${CONCATENATED_SEQUENCE}
+    echo "${TARGET_NAME},${TARGET_SUBSET_N_LINES},${TARGET_N_READS},${TARGET_LINE},${file}" >> "${output_dir}/${output_file}"
 }
 
 export -f process_file
@@ -126,7 +172,38 @@ export -f process_file
 # Initialize the output file (no header)
 > "${OUTPUT_DIR}/${OUTPUT_FILE}"
 
-# Run the loop with parallel command
-parallel -j "$NUM_JOBS" process_file ::: "${CONFIG_FILES[@]}" ::: "$FASTQ_R2" ::: "$FASTQ_R1" ::: "$OUTPUT_FILE" ::: "$OUTPUT_DIR" ::: "$PREFIX" ::: "$SUFFIX"
+# Run the parallel processing for subsetting and counting
+parallel -j "$NUM_JOBS" process_file ::: "${CONFIG_FILES[@]}" ::: "$FASTQ_R2" ::: "$FASTQ_R1" ::: "$OUTPUT_FILE" ::: "$OUTPUT_DIR" ::: "$PREFIX" ::: "$SUFFIX" ::: "$IRONTHRONE_DIR"
 
 echo "Output written to ${OUTPUT_DIR}/${OUTPUT_FILE}"
+
+# Process R1-R2 pairs sequentially
+echo "Processing R1-R2 pairs sequentially..."
+while IFS=, read -r TARGET_NAME TARGET_SUBSET_N_LINES TARGET_N_READS TARGET_LINE CONFIG_FILE; do
+    echo "Pairing R1-R2 files for ${TARGET_NAME}..."
+    mkdir -p "$OUTPUT_DIR/R1_R2_pairs/${TARGET_NAME}"
+    
+    seqkit pair -1 "$FASTQ_R1" -2 "${OUTPUT_DIR}/target_fastqs_r2/${TARGET_NAME}_R2_001${FASTQ_EXT}" \
+        --out-dir "$OUTPUT_DIR/R1_R2_pairs/${TARGET_NAME}" \
+        -j 16
+
+    mv "${OUTPUT_DIR}/R1_R2_pairs/${TARGET_NAME}/$(basename "$FASTQ_R1")" \
+       "${OUTPUT_DIR}/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R1_001${FASTQ_EXT}"
+    
+    # Decompress files if they were compressed
+    if $is_compressed; then
+        echo "Decompressing output files for ${TARGET_NAME}..."
+        zcat "${OUTPUT_DIR}/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R1_001${FASTQ_EXT}" > \
+            "${OUTPUT_DIR}/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R1_001.fastq"
+        zcat "${OUTPUT_DIR}/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R2_001${FASTQ_EXT}" > \
+            "${OUTPUT_DIR}/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R2_001.fastq"
+        # Remove compressed files
+        rm "${OUTPUT_DIR}/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R1_001${FASTQ_EXT}"
+        rm "${OUTPUT_DIR}/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R2_001${FASTQ_EXT}"
+    fi
+done < "${OUTPUT_DIR}/${OUTPUT_FILE}"
+
+# Sort the output file by TARGET_SUBSET_N_LINES (2nd column) numerically
+sort -t',' -k2,2n -o "${OUTPUT_DIR}/${OUTPUT_FILE}" "${OUTPUT_DIR}/${OUTPUT_FILE}"
+
+echo "All processing complete"
