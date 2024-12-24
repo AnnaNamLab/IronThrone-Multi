@@ -108,7 +108,7 @@ By default, the output directory (`<ID>_Results`) is created in the current dire
     FRP9_GEN_Results/
     ├── <TARGET1>/
     │ 	├── <TARGET1>.summTable.concat.txt
-    │ 	└── **<TARGET1>.summTable.concat.umi_collapsed.txt**    # This is the final merged output for TARGET1
+    │ 	└── <TARGET1>.summTable.concat.umi_collapsed.txt    # This is the final merged output for TARGET1
     ├── <TARGET2>/
     │ 	├── ...
     ├── ...    # One directory for each TARGET
