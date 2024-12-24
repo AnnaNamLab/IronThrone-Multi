@@ -40,6 +40,7 @@ A csv file containing:
     - `umilen`: UMI length (default: 12)
     - `bclen`: Barcode length (default: 16)
       > These `umilen` and `bclen` values are specific for FRP
+    - `jobs`: Maximum number of split parallel IronThrone runs
 - Example csv file:
     
     ```bash
