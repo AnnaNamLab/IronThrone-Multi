@@ -37,8 +37,9 @@ A csv file containing:
         - if the run is for probe-barcode, config file has suffix `_barcode.config`
         - For regular GoT, can set it to `.config` or just omit it
     - `n_subset`: How many subsets of fastq file to split into (for parallelization). Recommend a value between 5~10
-    - `umilen`: UMI length
-    - `bclen`: Barcode length
+    - `umilen`: UMI length (default: 12)
+    - `bclen`: Barcode length (default: 16)
+      > These `umilen` and `bclen` values are specific for FRP
 - Example csv file:
     
     ```bash
