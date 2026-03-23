@@ -2,10 +2,29 @@
 
 set -e
 
-# === This script prepares input files for the Ironethrone pipeline (v4.1 - 250109) === #
-# Input: Config files, FASTQ file
-# Output: CSV file containing target name, number of reads, target line, and concatenated sequence
-# Requirements: seqkit
+# === This script prepares input files for the IronThrone pipeline (v4.1) === #
+# Prepares input files for IronThrone by subsetting and pairing fastq files for each target.
+#
+# Behavior:
+#   - For each config file, extracts the target sequence (or from expected-sequence-csv).
+#   - Subsets the FASTQ files for each target using seqkit.
+#   - Pairs R1 and R2 files for each target.
+#   - Outputs a CSV with target name, number of reads, target line, and config file path.
+#
+# Output:
+#   - <PREFIX>ironethrone_params.csv in the output directory
+#     (CSV containing target name, number of lines of the subsetted fastq, number of reads, target line, and concatenated sequence)
+#   - Paired R1/R2 fastq files for each target in R1_R2_pairs/
+#
+# Requirements:
+#   - seqkit
+#
+# Example usage:
+#   ./IronThrone_input_preparation.sh -f R2.fastq -r R1.fastq -o output_dir --expected-sequence-csv expected.csv config1.config config2.config
+
+strip_trailing_cr() {
+    printf '%s' "${1%$'\r'}"
+}
 
 # Function to display help message
 show_help() {
@@ -23,15 +42,18 @@ show_help() {
     echo "  -n, --n_subset          Number to subset the fastq in the ironthrone run (DEFAULT: 10)"
     echo "  -j, --jobs              Number of parallel jobs (DEFAULT: 2)"
     echo "  --expected-sequence-csv Path to the expected sequence CSV file (optional)"
+    echo "                          If targets are missing, a completed copy is written in the output directory"
     echo "  --max-mismatch          Maximum mismatch percentage (optional, default: 0.2)"
     echo "  --help                  Show this help message and exit"
+    echo " <CONFIG_FILES...>       List of config files (required)"
     echo ""
     echo "This script processes config files specified as arguments."
-    echo "For each config file, it extracts sequences from the first three lines,"
-    echo "concatenates them, and searches for the concatenated sequence in the provided FASTQ file."
+    echo "For each config file, it derives the target sequence either from the expected-sequence CSV,"
+    echo "or from the config file itself using the continuity rule implemented in build_expected_sequence_csv.py."
+    echo "If the provided expected-sequence CSV is missing targets, a completed copy is written and used."
     echo "The script calculates the number of reads and determines a target line value."
     echo "The results are written to the specified output CSV file (ironethrone_params.csv) in the format:"
-    echo "TARGET_NAME,TARGET_TOTAL_N_LINES,TARGET_N_READS,TARGET_LINE,CONCATENATED_SEQUENCE"
+    echo "TARGET_NAME,TARGET_TOTAL_N_LINES,TARGET_N_READS,TARGET_LINE,CONFIG_FILE"
     echo ""
     echo "Example input file format:"
     echo "GCATCCACTTCCTGATTATAATCTT  1  25"
@@ -46,7 +68,11 @@ NUM_JOBS=2
 SUFFIX=".config"
 PREFIX=""
 N_SUBSET=10
-IRONTHRONE_DIR="$(dirname $(readlink -f $0))"
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+IRONTHRONE_DIR="$SCRIPT_DIR"
+EXPECTED_SEQUENCE_BUILDER="$SCRIPT_DIR/../utils/build_expected_sequence_csv.py"
+COMPLETE_EXPECTED_SEQUENCE_HELPER="$SCRIPT_DIR/../utils/complete_expected_sequence_csv.py"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 EXPECTED_SEQUENCE_CSV=""
 MAX_MISMATCH=0.2
 
@@ -91,6 +117,16 @@ if [ ! -f "$FASTQ_R2" ] || [ ! -f "$FASTQ_R1" ]; then
     exit 1
 fi
 
+if [ ! -f "$EXPECTED_SEQUENCE_BUILDER" ]; then
+    echo "Error: Expected-sequence helper not found at $EXPECTED_SEQUENCE_BUILDER"
+    exit 1
+fi
+
+if [ ! -f "$COMPLETE_EXPECTED_SEQUENCE_HELPER" ]; then
+    echo "Error: Expected-sequence completion helper not found at $COMPLETE_EXPECTED_SEQUENCE_HELPER"
+    exit 1
+fi
+
 # Check if both files have the same compression state
 is_r1_compressed=$([[ "$FASTQ_R1" =~ \.gz$ ]] && echo "true" || echo "false")
 is_r2_compressed=$([[ "$FASTQ_R2" =~ \.gz$ ]] && echo "true" || echo "false")
@@ -108,9 +144,35 @@ FASTQ_EXT=$($is_compressed && echo ".fastq.gz" || echo ".fastq")
 export FASTQ_EXT
 export is_compressed
 export N_SUBSET
+export EXPECTED_SEQUENCE_BUILDER
+export PYTHON_BIN
+export -f strip_trailing_cr
 
 OUTPUT_FILE="${PREFIX}ironethrone_params.csv"
+COMPLETED_EXPECTED_SEQUENCE_CSV="$OUTPUT_DIR/${PREFIX}expected_sequence.completed.csv"
 mkdir -p "$OUTPUT_DIR/target_fastqs_r2"
+
+if [ -n "$EXPECTED_SEQUENCE_CSV" ]; then
+    if [ ! -f "$EXPECTED_SEQUENCE_CSV" ]; then
+        echo "Error: expected-sequence CSV not found: $EXPECTED_SEQUENCE_CSV"
+        exit 1
+    fi
+
+    echo "Inspecting provided expected-sequence CSV for missing targets..."
+    "$PYTHON_BIN" "$COMPLETE_EXPECTED_SEQUENCE_HELPER" \
+        --input-csv "$EXPECTED_SEQUENCE_CSV" \
+        --output "$COMPLETED_EXPECTED_SEQUENCE_CSV" \
+        --prefix "$PREFIX" \
+        --suffix "$SUFFIX" \
+        "${CONFIG_FILES[@]}"
+
+    if [ -f "$COMPLETED_EXPECTED_SEQUENCE_CSV" ]; then
+        EXPECTED_SEQUENCE_CSV="$COMPLETED_EXPECTED_SEQUENCE_CSV"
+        echo "Using completed expected-sequence CSV: $EXPECTED_SEQUENCE_CSV"
+    else
+        echo "Using user-provided expected-sequence CSV: $EXPECTED_SEQUENCE_CSV"
+    fi
+fi
 
 # Function to process each file
 process_file() {
@@ -137,21 +199,16 @@ process_file() {
 
     if [ -n "$expected_sequence_csv" ]; then
         PATTERN_SEQUENCE=$(awk -F, -v target="$TARGET_NAME" '$1 == target {print $2}' "$expected_sequence_csv")
+        PATTERN_SEQUENCE="$(strip_trailing_cr "$PATTERN_SEQUENCE")"
         if [ -z "$PATTERN_SEQUENCE" ]; then
-            echo "TARGET $TARGET_NAME not found in the expected sequence CSV file. Using LINE1+LINE3+LINE2 from config file."
-            LINE1=$(sed -n '1p' "$file" | cut -f1)
-            LINE2=$(sed -n '2p' "$file" | cut -f1)
-            LINE3=$(sed -n '3p' "$file" | cut -f1)
-            PATTERN_SEQUENCE="${LINE1}${LINE3}${LINE2}"
+            echo "TARGET $TARGET_NAME not found in the expected sequence CSV file. Deriving the expected sequence from the config file."
+            PATTERN_SEQUENCE=$("$PYTHON_BIN" "$EXPECTED_SEQUENCE_BUILDER" --sequence-only "$file")
         else
             echo "Using pattern sequence from expected sequence CSV file for TARGET $TARGET_NAME."
         fi
     else
-        echo "Expected sequence CSV file not specified. Using LINE1+LINE3+LINE2 from config file."
-        LINE1=$(sed -n '1p' "$file" | cut -f1)
-        LINE2=$(sed -n '2p' "$file" | cut -f1)
-        LINE3=$(sed -n '3p' "$file" | cut -f1)
-        PATTERN_SEQUENCE="${LINE1}${LINE3}${LINE2}"
+        echo "Expected sequence CSV file not specified. Deriving the expected sequence from the config file."
+        PATTERN_SEQUENCE=$("$PYTHON_BIN" "$EXPECTED_SEQUENCE_BUILDER" --sequence-only "$file")
     fi
 
     MAX_MISMATCH_COUNT=$(echo "scale=0; ${#PATTERN_SEQUENCE} * $max_mismatch / 1" | bc)
@@ -203,7 +260,13 @@ echo "Output written to ${OUTPUT_DIR}/${OUTPUT_FILE}"
 
 # Process R1-R2 pairs sequentially (due to memory consumption)
 echo ""
-while IFS=, read -r TARGET_NAME TARGET_SUBSET_N_LINES TARGET_N_READS TARGET_LINE CONFIG_FILE; do
+while IFS=, read -r TARGET_NAME TARGET_SUBSET_N_LINES TARGET_N_READS TARGET_LINE CONFIG_FILE || [[ -n "${TARGET_NAME}${TARGET_SUBSET_N_LINES}${TARGET_N_READS}${TARGET_LINE}${CONFIG_FILE}" ]]; do
+    TARGET_NAME="$(strip_trailing_cr "${TARGET_NAME:-}")"
+    TARGET_SUBSET_N_LINES="$(strip_trailing_cr "${TARGET_SUBSET_N_LINES:-}")"
+    TARGET_N_READS="$(strip_trailing_cr "${TARGET_N_READS:-}")"
+    TARGET_LINE="$(strip_trailing_cr "${TARGET_LINE:-}")"
+    CONFIG_FILE="$(strip_trailing_cr "${CONFIG_FILE:-}")"
+
     echo "Pairing R1-R2 files for ${TARGET_NAME}..."
     mkdir -p "$OUTPUT_DIR/R1_R2_pairs/${TARGET_NAME}"
     

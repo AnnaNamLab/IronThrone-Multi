@@ -1,7 +1,109 @@
 #!/bin/bash
 
-set -e
-# === This script runs ironthrone using input parameters csv file (v4.2 - 250116) === #
+set -euo pipefail
+# === IronThrone Multi Pipeline Runner (v4.2) === #
+#
+# This script runs the IronThrone-Multi pipeline using a parameter file describing all required inputs.
+#
+# PARAMS_FILE format:
+#   [R1-fastqs]                List of R1 fastq files (one per line)
+#   [R2-fastqs]                List of R2 fastq files (one per line)
+#   [config-files]             List of config files (one per line)
+#   [barcode-whitelist]        Path to barcode whitelist file
+#   [expected-sequence-csv]    Path to expected sequence CSV file (optional)
+#   [ironthrone-args]          Comma-separated key-value pairs for pipeline arguments
+#
+# Output:
+#   - Results for each target in <ID>_Results/<TARGET>/
+#   - Final merged output for each target: <TARGET>.summTable.concat.umi_collapsed.txt
+#   - Post-processed output for each target: <TARGET>.ironthrone_out_pp.csv
+#   - Combined post-processed output: <ID>_Results/ironthrone_out_pp.csv
+#   - Processed input files in <ID>_Results/processed_input/
+#
+# Requirements:
+#   - bash, seqkit, GNU parallel, Python, pandas, numpy
+#
+# Example usage:
+#   ./ironthrone_multi.sh --id myRun --params ./input/params.txt
+
+strip_trailing_cr() {
+    printf '%s' "${1%$'\r'}"
+}
+
+trim_field() {
+    local value
+    value="$(strip_trailing_cr "$1")"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+resolve_config_path() {
+    local config_file="$1"
+    local config_basename resolved
+
+    if [ -f "$config_file" ]; then
+        printf '%s' "$config_file"
+        return 0
+    fi
+
+    config_basename="$(basename "$config_file")"
+    resolved="${CONFIG_FILES_BY_BASENAME[$config_basename]:-}"
+    if [ -n "$resolved" ] && [ -f "$resolved" ]; then
+        printf '%s' "$resolved"
+        return 0
+    fi
+
+    printf '%s' "$config_file"
+    return 1
+}
+
+expand_config_entries() {
+    local entry config_dir=""
+    local dir_count=0
+    local -a explicit_files=()
+    local -a expanded_files=()
+
+    if [ ${#CONFIG_FILE_ENTRIES[@]} -eq 0 ]; then
+        echo "Error: [config-files] section is empty." >&2
+        exit 1
+    fi
+
+    for entry in "${CONFIG_FILE_ENTRIES[@]}"; do
+        if [ -d "$entry" ]; then
+            dir_count=$((dir_count + 1))
+            config_dir="$entry"
+        else
+            explicit_files+=("$entry")
+        fi
+    done
+
+    if [ "$dir_count" -gt 1 ]; then
+        echo "Error: [config-files] accepts at most one directory." >&2
+        exit 1
+    fi
+
+    if [ "$dir_count" -eq 1 ] && [ ${#explicit_files[@]} -gt 0 ]; then
+        echo "Error: [config-files] cannot mix a directory with individual config files." >&2
+        exit 1
+    fi
+
+    if [ "$dir_count" -eq 1 ]; then
+        while IFS= read -r -d '' entry; do
+            expanded_files+=("$entry")
+        done < <(find "$config_dir" -maxdepth 1 -type f -name '*.config' -print0 | sort -z)
+
+        if [ ${#expanded_files[@]} -eq 0 ]; then
+            echo "Error: no .config files found in directory: $config_dir" >&2
+            exit 1
+        fi
+
+        CONFIG_FILES=("${expanded_files[@]}")
+        return 0
+    fi
+
+    CONFIG_FILES=("${explicit_files[@]}")
+}
 
 # Function to display help message
 show_help() {
@@ -18,6 +120,7 @@ show_help() {
     echo "  --help                  Show this help message and exit"
     echo ""
     echo "This script runs the IronThrone pipeline using the specified parameters file."
+    echo "It also writes a combined post-processed CSV: <OUTPUT_DIR>/ironthrone_out_pp.csv."
     echo "The parameters file should contain sections with headers and values as described below:"
     echo ""
     echo "[R1-fastqs]"
@@ -28,6 +131,7 @@ show_help() {
     echo ""
     echo "[config-files]"
     echo "Path to configuration files, one per line (one per target)"
+    echo "Or a single directory containing .config files"
     echo "Filename convention: <PREFIX>_<target_name>_[mutation|barcode].config"
     echo "e.g. FRP9_GENlib_IRF8_Mut1_mutation.config"
     echo ""
@@ -45,6 +149,7 @@ show_help() {
 # Set default values
 IRONTHRONE_DIR="$(dirname $(readlink -f $0))"
 SKIP_INPUT_PREP=false
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python || true)}"
 
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -70,25 +175,35 @@ fi
 OUTDIR=${OUTDIR:-"${ID}_Results"}
 mkdir -p $OUTDIR
 
+if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
+    echo "Error: active python interpreter not found in PATH" >&2
+    exit 1
+fi
+
 declare -A ironthrone_args
+declare -A CONFIG_FILES_BY_BASENAME
 declare -a R1_FASTQ_FILES
 declare -a R2_FASTQ_FILES
+declare -a CONFIG_FILE_ENTRIES
 declare -a CONFIG_FILES
 EXPECTED_SEQUENCE_CSV=""
 
 while IFS= read -r line || [ -n "$line" ]; do
+    line="$(trim_field "$line")"
     if [[ $line =~ ^\[.*\]$ ]]; then
         section=${line:1:-1}
     elif [[ -n $line ]]; then
         if [[ $section == "ironthrone-args" ]]; then
             IFS=',' read -r key value <<< "$line"
+            key="$(trim_field "$key")"
+            value="$(trim_field "$value")"
             ironthrone_args[$key]=$value
         elif [[ $section == "R1-fastqs" ]]; then
             R1_FASTQ_FILES+=("$line")
         elif [[ $section == "R2-fastqs" ]]; then
             R2_FASTQ_FILES+=("$line")
         elif [[ $section == "config-files" ]]; then
-            CONFIG_FILES+=("$line")
+            CONFIG_FILE_ENTRIES+=("$line")
         elif [[ $section == "barcode-whitelist" ]]; then
             BARCODE_WHITELIST="$line"
         elif [[ $section == "expected-sequence-csv" ]]; then
@@ -98,6 +213,12 @@ while IFS= read -r line || [ -n "$line" ]; do
         fi
     fi
 done < "$PARAMS_FILE"
+
+expand_config_entries
+
+for config_file in "${CONFIG_FILES[@]}"; do
+    CONFIG_FILES_BY_BASENAME["$(basename "$config_file")"]="$config_file"
+done
 
 # Preprocess Arguments
 PREFIX=${ironthrone_args[prefix]:-""}
@@ -109,7 +230,7 @@ UMILEN=${ironthrone_args[umilen]:-12}
 BCLEN=${ironthrone_args[bclen]:-16}
 MMTCH=${ironthrone_args[mmtch]:-0.2}
 DUPCUT=${ironthrone_args[dupcut]:-2}
-PCT_READ_THRESHOLD=${ironthrone_args[pct_read_threshold]:-0.75}
+PCT_READ_THRESHOLD=${ironthrone_args[pcr_read_threshold]:-${ironthrone_args[pct_read_threshold]:-0.75}}
 JOBS=${ironthrone_args[jobs]:-4}
 THREADS_IRONTHRONE=${ironthrone_args[threads_ironthrone]:-8}
 
@@ -153,7 +274,7 @@ if [ "$SKIP_INPUT_PREP" = false ]; then
         --suffix $SUFFIX \
         -o $OUTDIR/processed_input \
         --n_subset ${ironthrone_args[n_subset]:-10} \
-        -j 4 \
+        -j $JOBS \
         --ironthrone-dir $IRONTHRONE_DIR \
         --expected-sequence-csv "$EXPECTED_SEQUENCE_CSV" \
         --max-mismatch "$MAX_MISMATCH" \
@@ -162,8 +283,27 @@ else
     echo "Skipping input preparation step..."
 fi
 
+PARAMS_CSV="$OUTDIR/processed_input/${PREFIX}ironethrone_params.csv"
+if [ ! -f "$PARAMS_CSV" ]; then
+    echo "Error: processed params CSV not found: $PARAMS_CSV" >&2
+    echo "If you are using --skip-input-prep, point --outdir to an existing results directory with processed_input/" >&2
+    exit 1
+fi
+
 # 3. Run IronThrone for each target
-while IFS=',' read -r TARGET_NAME TARGET_TOTAL_N_LINES TARGET_N_READS TARGET_LINE CONFIG_FILE; do
+while IFS=',' read -r TARGET_NAME TARGET_TOTAL_N_LINES TARGET_N_READS TARGET_LINE CONFIG_FILE || [[ -n "${TARGET_NAME}${TARGET_TOTAL_N_LINES}${TARGET_N_READS}${TARGET_LINE}${CONFIG_FILE}" ]]; do
+    TARGET_NAME="$(trim_field "${TARGET_NAME:-}")"
+    TARGET_TOTAL_N_LINES="$(trim_field "${TARGET_TOTAL_N_LINES:-}")"
+    TARGET_N_READS="$(trim_field "${TARGET_N_READS:-}")"
+    TARGET_LINE="$(trim_field "${TARGET_LINE:-}")"
+    CONFIG_FILE="$(trim_field "${CONFIG_FILE:-}")"
+    RESOLVED_CONFIG_FILE="$(resolve_config_path "$CONFIG_FILE" || true)"
+
+    if [ "$RESOLVED_CONFIG_FILE" != "$CONFIG_FILE" ]; then
+        echo "Resolved cached config path for ${TARGET_NAME}: $CONFIG_FILE -> $RESOLVED_CONFIG_FILE"
+        CONFIG_FILE="$RESOLVED_CONFIG_FILE"
+    fi
+
     R1_FASTQ_FILE="$OUTDIR/processed_input/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R1_001.fastq"
     R2_FASTQ_FILE="$OUTDIR/processed_input/R1_R2_pairs/${TARGET_NAME}/${TARGET_NAME}_R2_001.fastq"
 
@@ -176,6 +316,11 @@ while IFS=',' read -r TARGET_NAME TARGET_TOTAL_N_LINES TARGET_N_READS TARGET_LIN
     # Verify CONFIG_FILE has the SUFFIX
     if [[ "$CONFIG_FILE" != *"$SUFFIX" ]]; then
         echo "Error: CONFIG_FILE does not have the required suffix: $SUFFIX"
+        exit 1
+    fi
+
+    if [ ! -f "$CONFIG_FILE" ]; then
+        echo "Error: resolved CONFIG_FILE does not exist: $CONFIG_FILE" >&2
         exit 1
     fi
 
@@ -205,8 +350,14 @@ while IFS=',' read -r TARGET_NAME TARGET_TOTAL_N_LINES TARGET_N_READS TARGET_LIN
 
     echo ""
 
-done < $OUTDIR/processed_input/${PREFIX}ironethrone_params.csv
+done < "$PARAMS_CSV"
+
+echo "Running integrated IronThrone post-processing..."
+"$PYTHON_BIN" "$IRONTHRONE_DIR/process_ironthrone_single_run.py" \
+    --resultdir "$OUTDIR"
 
 if [ -d ${OUTDIR}/processed_input/target_fastqs_r2 ]; then
     rm -r ${OUTDIR}/processed_input/target_fastqs_r2
 fi
+
+echo "Combined post-processed output: $OUTDIR/ironthrone_out_pp.csv"

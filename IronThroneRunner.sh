@@ -1,10 +1,21 @@
 #!/bin/bash
 
-# IronThrone Runner Script v2.0 (241210)
+# IronThrone Runner Script v2.0
 # This script processes paired-end fastq files through the IronThrone pipeline
 # with shuffling (optional) and automatic splitting for parallel processing.
+#
+# Output:
+#   - Final merged output: <TARGET>.summTable.concat.umi_collapsed.txt in the output directory
+#   - All intermediate files are stored in the output directory
+#
+# Example usage:
+#   ./IronThroneRunner.sh -f1 R1.fastq -f2 R2.fastq -w whitelist.txt -c config.config -s sample1 -o output_dir
+#
+# Requirements:
+#   - ~/miniforge3/envs/ase/bin/python
+#   - IronThrone-GoT.py Python script
 
-set -e
+set -euo pipefail
 
 # Function to display usage information
 usage() {
@@ -118,6 +129,9 @@ split_fastq_files() {
 # Function to run IronThrone in parallel
 run_ironthrone_parallel() {
     local commands_file="${commands_dir}/parallel_commands.txt"
+    local joblog="${commands_dir}/parallel_joblog.tsv"
+    local retry_commands_file="${commands_dir}/parallel_retry_commands.txt"
+    local retry_joblog="${commands_dir}/parallel_retry_joblog.tsv"
     > "$commands_file"
     
     for i in "$split_dir"/split.R1*.fastq; do
@@ -127,14 +141,43 @@ run_ironthrone_parallel() {
         local out_subdir="$result_dir/${suffix}"
         mkdir -p "$out_subdir"
         
-        echo "perl ${ironthrone_dir}/IronThrone-GoT -r ${run} -f1 ${r1} -f2 ${r2} -c ${config} \
+        echo "${python_bin} ${ironthrone_dir}/IronThrone-GoT.py -r ${run} -f1 ${r1} -f2 ${r2} -c ${config} \
         -w ${whitelist} -u ${umilen} -b ${bclen} -o ${out_subdir} \
         -m ${mmtch} -p ${postP} -d 1 -s ${sample} -l ${log} \
         -k ${keepouts} -v ${verbose} -t ${threads}" >> "$commands_file"
     done
     
     echo "Running $jobs instances of IronThrone in parallel..."
-    parallel -j "$jobs" :::: "$commands_file"
+    rm -f "$joblog" "$retry_commands_file" "$retry_joblog"
+
+    local parallel_status=0
+    parallel --joblog "$joblog" -j "$jobs" :::: "$commands_file" || parallel_status=$?
+
+    if [ "$parallel_status" -eq 0 ]; then
+        return 0
+    fi
+
+    echo "Parallel IronThrone run reported $parallel_status failed split job(s)." >&2
+
+    mapfile -t failed_commands < <(awk -F '\t' 'NR > 1 && $7 != 0 {print $9}' "$joblog")
+    if [ "${#failed_commands[@]}" -eq 0 ]; then
+        echo "No failed commands were captured in $joblog." >&2
+        return "$parallel_status"
+    fi
+
+    printf '%s\n' "${failed_commands[@]}" > "$retry_commands_file"
+    echo "Retrying ${#failed_commands[@]} failed split job(s) serially..."
+
+    for cmd in "${failed_commands[@]}"; do
+        local out_subdir
+        out_subdir=$(printf '%s\n' "$cmd" | sed -n 's/.* -o \([^ ]*\).*/\1/p')
+        if [ -n "$out_subdir" ] && [ -d "$out_subdir" ]; then
+            rm -rf "$out_subdir"
+            mkdir -p "$out_subdir"
+        fi
+    done
+
+    parallel --joblog "$retry_joblog" -j 1 :::: "$retry_commands_file"
 }
 
 #Set Up Command Line Option Defaults
@@ -157,6 +200,7 @@ threads=4
 jobs=4
 ironthrone_dir=./ironthrone
 total_lines=""
+python_bin="${PYTHON_BIN:-$(command -v python || true)}"
 
 # Add function to setup directory structure
 setup_directories() {
@@ -180,7 +224,7 @@ setup_directories() {
 }
 
 # Parse command line arguments
-while [ "$1" != "" ]; do
+while [ "$#" -gt 0 ]; do
     case $1 in
         -f1 | --fastqR1 )        shift
                     fastqR1=$1
@@ -257,6 +301,11 @@ while [ "$1" != "" ]; do
 done
 
 # Main execution
+if [ ! -x "$python_bin" ]; then
+    echo "Error: Python interpreter not found or not executable: $python_bin"
+    exit 1
+fi
+
 validate_inputs
 setup_directories
 if [ "$shuffle_fastq" = 1 ]; then
@@ -267,7 +316,7 @@ run_ironthrone_parallel
 
 # Run final concatenation
 echo "Combining IronThrone output..."
-Rscript ${ironthrone_dir}/Combine_IronThrone_Parallel_Output.R "$result_dir" "$sample" \
+"$python_bin" ${ironthrone_dir}/Combine_IronThrone_Parallel_Output.py "$result_dir" "$sample" \
     "$pcr_read_threshold" "$levenshtein_distance" "$dupcut" "$threads"
 
 echo "All intermediate files are stored in: $outdir"
