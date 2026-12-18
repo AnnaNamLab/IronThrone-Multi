@@ -70,8 +70,14 @@ PREFIX=""
 N_SUBSET=10
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 IRONTHRONE_DIR="$SCRIPT_DIR"
-EXPECTED_SEQUENCE_BUILDER="$SCRIPT_DIR/../utils/build_expected_sequence_csv.py"
-COMPLETE_EXPECTED_SEQUENCE_HELPER="$SCRIPT_DIR/../utils/complete_expected_sequence_csv.py"
+# The expected-sequence helpers sit in utils/ next to this script (standalone IronThrone-Multi)
+# or one level up (GoT-Multi-ML, where this script is in 1_ironthrone_multi_py/).
+UTILS_DIR="$SCRIPT_DIR/utils"
+if [ ! -f "$UTILS_DIR/build_expected_sequence_csv.py" ]; then
+    UTILS_DIR="$SCRIPT_DIR/../utils"
+fi
+EXPECTED_SEQUENCE_BUILDER="$UTILS_DIR/build_expected_sequence_csv.py"
+COMPLETE_EXPECTED_SEQUENCE_HELPER="$UTILS_DIR/complete_expected_sequence_csv.py"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 EXPECTED_SEQUENCE_CSV=""
 MAX_MISMATCH=0.2
@@ -140,10 +146,26 @@ fi
 is_compressed=$is_r1_compressed
 FASTQ_EXT=$($is_compressed && echo ".fastq.gz" || echo ".fastq")
 
+# Longest read among the first R2 records. seqkit grep can only match a read that is at least
+# as long as the pattern, so this exposes a barcode/UMI FASTQ supplied as R2 before the long search.
+R2_SAMPLE_N_READS=10000
+if $is_compressed; then
+    R2_SAMPLE_MAX_READ_LEN=$(zcat -- "$FASTQ_R2" 2>/dev/null | head -n $((R2_SAMPLE_N_READS * 4)) | awk 'NR % 4 == 2 && length($0) > max {max = length($0)} END {print max + 0}')
+else
+    R2_SAMPLE_MAX_READ_LEN=$(head -n $((R2_SAMPLE_N_READS * 4)) -- "$FASTQ_R2" | awk 'NR % 4 == 2 && length($0) > max {max = length($0)} END {print max + 0}')
+fi
+
+if [ "$R2_SAMPLE_MAX_READ_LEN" -eq 0 ]; then
+    echo "Error: no reads found in R2 FASTQ file: $FASTQ_R2" >&2
+    exit 1
+fi
+
 # Export variables needed by parallel processes
 export FASTQ_EXT
 export is_compressed
 export N_SUBSET
+export R2_SAMPLE_N_READS
+export R2_SAMPLE_MAX_READ_LEN
 export EXPECTED_SEQUENCE_BUILDER
 export PYTHON_BIN
 export -f strip_trailing_cr
@@ -211,6 +233,12 @@ process_file() {
         PATTERN_SEQUENCE=$("$PYTHON_BIN" "$EXPECTED_SEQUENCE_BUILDER" --sequence-only "$file")
     fi
 
+    if [ "${#PATTERN_SEQUENCE}" -gt "$R2_SAMPLE_MAX_READ_LEN" ]; then
+        echo "Error: the expected sequence for TARGET $TARGET_NAME is ${#PATTERN_SEQUENCE} bp, but R2 reads are at most ${R2_SAMPLE_MAX_READ_LEN} bp (first ${R2_SAMPLE_N_READS} reads of $fastq_r2)." >&2
+        echo "       No read can contain it. Check that [R2-fastqs] lists the target-sequence read and not the barcode/UMI read (R1)." >&2
+        return 1
+    fi
+
     MAX_MISMATCH_COUNT=$(echo "scale=0; ${#PATTERN_SEQUENCE} * $max_mismatch / 1" | bc)
     echo "Using MAX_MISMATCH_COUNT=$MAX_MISMATCH_COUNT to search and subset fastq for TARGET=$TARGET_NAME"
 
@@ -239,6 +267,10 @@ process_file() {
     # Calculate the number of reads
     TARGET_N_READS=$((TARGET_SUBSET_N_LINES / 4))
 
+    if [ "$TARGET_N_READS" -eq 0 ]; then
+        echo "WARNING: no R2 reads matched the expected sequence for TARGET $TARGET_NAME (up to $MAX_MISMATCH_COUNT mismatches)." >&2
+    fi
+
     # Calculate TARGET_LINE as TARGET_SUBSET_N_LINES divided by n_subset and ensure it is a multiple of 4
     ## ? Adding 3 ensures that when we divide by 4 and then multiply by 4,
     ## ? we round up to the next multiple of 4 if TARGET_N_READS is not already a multiple of 4.
@@ -254,9 +286,29 @@ export -f process_file
 > "${OUTPUT_DIR}/${OUTPUT_FILE}"
 
 # Run the parallel processing for subsetting and counting
-parallel -j "$NUM_JOBS" process_file ::: "${CONFIG_FILES[@]}" ::: "$FASTQ_R2" ::: "$FASTQ_R1" ::: "$OUTPUT_FILE" ::: "$OUTPUT_DIR" ::: "$PREFIX" ::: "$SUFFIX" ::: "$IRONTHRONE_DIR" ::: "$EXPECTED_SEQUENCE_CSV" ::: "$MAX_MISMATCH"
+## ? --halt now,fail=1 stops the remaining searches as soon as one target fails (e.g. the read-length check).
+parallel --halt now,fail=1 -j "$NUM_JOBS" process_file ::: "${CONFIG_FILES[@]}" ::: "$FASTQ_R2" ::: "$FASTQ_R1" ::: "$OUTPUT_FILE" ::: "$OUTPUT_DIR" ::: "$PREFIX" ::: "$SUFFIX" ::: "$IRONTHRONE_DIR" ::: "$EXPECTED_SEQUENCE_CSV" ::: "$MAX_MISMATCH"
 
 echo "Output written to ${OUTPUT_DIR}/${OUTPUT_FILE}"
+
+# Targets without reads stay in the params CSV (with 0 reads) and are skipped downstream.
+# If every target is empty there is nothing to genotype, so stop here.
+N_TARGETS=$(awk -F, 'NF > 0' "${OUTPUT_DIR}/${OUTPUT_FILE}" | wc -l)
+N_EMPTY_TARGETS=$(awk -F, '$2 == 0' "${OUTPUT_DIR}/${OUTPUT_FILE}" | wc -l)
+
+if [ "$N_EMPTY_TARGETS" -eq "$N_TARGETS" ]; then
+    echo "" >&2
+    echo "Error: none of the ${N_TARGETS} target(s) matched any R2 read, so there is nothing to genotype." >&2
+    echo "       Check that [R2-fastqs] lists the target-sequence read of this library, and that the expected" >&2
+    echo "       sequences (expected-sequence CSV or config files) are the ones designed for it." >&2
+    exit 1
+fi
+
+if [ "$N_EMPTY_TARGETS" -gt 0 ]; then
+    echo "" >&2
+    echo "WARNING: ${N_EMPTY_TARGETS} of ${N_TARGETS} target(s) have no matching R2 reads and will be skipped:" >&2
+    awk -F, '$2 == 0 {print "  - " $1}' "${OUTPUT_DIR}/${OUTPUT_FILE}" >&2
+fi
 
 # Process R1-R2 pairs sequentially (due to memory consumption)
 echo ""
@@ -266,6 +318,11 @@ while IFS=, read -r TARGET_NAME TARGET_SUBSET_N_LINES TARGET_N_READS TARGET_LINE
     TARGET_N_READS="$(strip_trailing_cr "${TARGET_N_READS:-}")"
     TARGET_LINE="$(strip_trailing_cr "${TARGET_LINE:-}")"
     CONFIG_FILE="$(strip_trailing_cr "${CONFIG_FILE:-}")"
+
+    if [ "$TARGET_SUBSET_N_LINES" = "0" ]; then
+        echo "Skipping R1-R2 pairing for ${TARGET_NAME} (no matching R2 reads)."
+        continue
+    fi
 
     echo "Pairing R1-R2 files for ${TARGET_NAME}..."
     mkdir -p "$OUTPUT_DIR/R1_R2_pairs/${TARGET_NAME}"
