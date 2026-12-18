@@ -105,6 +105,91 @@ expand_config_entries() {
     CONFIG_FILES=("${explicit_files[@]}")
 }
 
+# Print the first header line of a FASTQ file (plain or gzipped).
+fastq_first_header() {
+    local fastq="$1"
+
+    if [[ "$fastq" == *.gz ]]; then
+        # head closes the pipe after one line, so zcat exits with SIGPIPE; that is expected.
+        zcat -- "$fastq" 2>/dev/null | head -n 1 || true
+    else
+        head -n 1 -- "$fastq"
+    fi
+}
+
+# Print the read number (1 or 2) recorded in a FASTQ header, or nothing if the header has none.
+#   Illumina CASAVA >= 1.8:  @<instrument>:...:<y> 2:N:0:<index>
+#   Older style:             @<read id>/2
+fastq_read_number() {
+    local header
+    header="$(strip_trailing_cr "$1")"
+
+    if [[ "$header" =~ [[:space:]]([12]):[YN]:[0-9]+ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    elif [[ "$header" =~ /([12])$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    fi
+}
+
+# Catch a mixed-up [R1-fastqs] / [R2-fastqs] section before the long subsetting step.
+# A barcode/UMI FASTQ supplied as R2 does not fail on its own: seqkit simply matches no reads.
+validate_fastq_inputs() {
+    local errors=0
+    local i fastq expected resolved read_number
+    local -a files=()
+    local -a expected_read_numbers=()
+    local -A seen_in_section=()
+
+    if [ ${#R1_FASTQ_FILES[@]} -eq 0 ] || [ ${#R2_FASTQ_FILES[@]} -eq 0 ]; then
+        echo "Error: [R1-fastqs] and [R2-fastqs] must each list at least one FASTQ file." >&2
+        exit 1
+    fi
+
+    if [ ${#R1_FASTQ_FILES[@]} -ne ${#R2_FASTQ_FILES[@]} ]; then
+        echo "Error: [R1-fastqs] lists ${#R1_FASTQ_FILES[@]} file(s) but [R2-fastqs] lists ${#R2_FASTQ_FILES[@]}." >&2
+        exit 1
+    fi
+
+    for fastq in "${R1_FASTQ_FILES[@]}"; do
+        files+=("$fastq")
+        expected_read_numbers+=(1)
+    done
+    for fastq in "${R2_FASTQ_FILES[@]}"; do
+        files+=("$fastq")
+        expected_read_numbers+=(2)
+    done
+
+    for i in "${!files[@]}"; do
+        fastq="${files[$i]}"
+        expected="${expected_read_numbers[$i]}"
+
+        if [ ! -f "$fastq" ]; then
+            echo "Error: [R${expected}-fastqs] file does not exist: $fastq" >&2
+            errors=$((errors + 1))
+            continue
+        fi
+
+        resolved="$(readlink -f -- "$fastq")"
+        if [ -n "${seen_in_section[$resolved]:-}" ]; then
+            echo "Error: the same FASTQ file is listed in ${seen_in_section[$resolved]} and [R${expected}-fastqs]: $fastq" >&2
+            errors=$((errors + 1))
+        fi
+        seen_in_section[$resolved]="[R${expected}-fastqs]"
+
+        read_number="$(fastq_read_number "$(fastq_first_header "$fastq")")"
+        if [ -n "$read_number" ] && [ "$read_number" != "$expected" ]; then
+            echo "Error: [R${expected}-fastqs] file holds read ${read_number} records according to its FASTQ header: $fastq" >&2
+            errors=$((errors + 1))
+        fi
+    done
+
+    if [ "$errors" -gt 0 ]; then
+        echo "Check the [R1-fastqs] and [R2-fastqs] sections of $PARAMS_FILE." >&2
+        echo "R1 is the cell barcode + UMI read; R2 is the read that contains the target sequence." >&2
+        exit 1
+    fi
+}
+
 # Function to display help message
 show_help() {
     echo "Usage: $0 --id <ID> --params <PARAMS_FILE> [-o|--outdir <OUTPUT_DIR>] [--iron_throne_dir <IRONTHRONE_DIR>] [--skip-input-prep]"
@@ -115,7 +200,7 @@ show_help() {
     echo ""
     echo "Options (Optional):"
     echo "  -o, --outdir            Output directory (default: <ID>_Results)"
-    echo "  --iron_throne_dir       Directory containing IronThrone scripts (default: ./ironthrone)"
+    echo "  --iron_throne_dir       Directory containing IronThrone scripts (default: the directory of this script)"
     echo "  --skip-input-prep       Skip the input preparation step"
     echo "  --help                  Show this help message and exit"
     echo ""
@@ -142,11 +227,15 @@ show_help() {
     echo "Path to the expected sequence CSV file (optional)"
     echo ""
     echo "[ironthrone-args]"
-    echo "Comma-separated key-value pairs for IronThrone arguments"
-    echo "e.g. prefix=FRP, suffix=.config, max-mismatch=0.2"
+    echo "IronThrone arguments, one <key>,<value> pair per line"
+    echo "e.g. prefix,FRP9_GENlib_"
+    echo "     suffix,_mutation.config"
+    echo "     max-mismatch,0.2"
 }
 
 # Set default values
+ID=""
+PARAMS_FILE=""
 IRONTHRONE_DIR="$(dirname $(readlink -f $0))"
 SKIP_INPUT_PREP=false
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python || true)}"
@@ -171,6 +260,11 @@ if [ -z "$ID" ] || [ -z "$PARAMS_FILE" ]; then
     exit 1
 fi
 
+if [ ! -f "$PARAMS_FILE" ]; then
+    echo "Error: params file not found: $PARAMS_FILE" >&2
+    exit 1
+fi
+
 # If OUTDIR is not set, use the $ID_result in current directory
 OUTDIR=${OUTDIR:-"${ID}_Results"}
 mkdir -p $OUTDIR
@@ -187,6 +281,8 @@ declare -a R2_FASTQ_FILES
 declare -a CONFIG_FILE_ENTRIES
 declare -a CONFIG_FILES
 EXPECTED_SEQUENCE_CSV=""
+BARCODE_WHITELIST=""
+section=""
 
 while IFS= read -r line || [ -n "$line" ]; do
     line="$(trim_field "$line")"
@@ -216,6 +312,17 @@ done < "$PARAMS_FILE"
 
 expand_config_entries
 
+# The whitelist is first read by IronThrone itself, i.e. only after the long input preparation step.
+if [ -z "$BARCODE_WHITELIST" ]; then
+    echo "Error: [barcode-whitelist] section is missing or empty in $PARAMS_FILE" >&2
+    exit 1
+fi
+
+if [ ! -f "$BARCODE_WHITELIST" ]; then
+    echo "Error: barcode whitelist file does not exist: $BARCODE_WHITELIST" >&2
+    exit 1
+fi
+
 for config_file in "${CONFIG_FILES[@]}"; do
     CONFIG_FILES_BY_BASENAME["$(basename "$config_file")"]="$config_file"
 done
@@ -235,6 +342,8 @@ JOBS=${ironthrone_args[jobs]:-4}
 THREADS_IRONTHRONE=${ironthrone_args[threads_ironthrone]:-8}
 
 if [ "$SKIP_INPUT_PREP" = false ]; then
+    validate_fastq_inputs
+
     # 1. Concatenates multiple FASTQ files into a single FASTQ file or copies the single FASTQ file
     mkdir -p $OUTDIR/processed_input
     
@@ -322,6 +431,13 @@ while IFS=',' read -r TARGET_NAME TARGET_TOTAL_N_LINES TARGET_N_READS TARGET_LIN
     if [ ! -f "$CONFIG_FILE" ]; then
         echo "Error: resolved CONFIG_FILE does not exist: $CONFIG_FILE" >&2
         exit 1
+    fi
+
+    # A target without reads has nothing to genotype, and IronThroneRunner.sh cannot split an empty FASTQ.
+    if [ "$TARGET_TOTAL_N_LINES" = "0" ]; then
+        echo "" >&2
+        echo "WARNING: skipping IronThrone for ${TARGET_NAME}: no R2 reads matched its expected sequence." >&2
+        continue
     fi
 
     echo ""

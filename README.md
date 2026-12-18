@@ -105,6 +105,16 @@ jobs,12
 List the paired FASTQ files for the run, one path per line.
 Multiple lanes are allowed.
 
+`R1` is the cell barcode + UMI read and `R2` is the read that contains the target sequence.
+Before the FASTQ subsetting step starts, the run stops with an error if:
+
+- the two sections list a different number of files, or the same file appears twice
+- a FASTQ header shows that a file sits in the wrong section (for example an `R1` file under `[R2-fastqs]`)
+- the `R2` reads are shorter than a target's expected sequence, so that no read could match
+- none of the targets matches any `R2` read
+
+A target that matches no `R2` read while others do is reported with a warning and skipped.
+
 ### `[config-files]`
 
 You can provide either:
@@ -187,10 +197,10 @@ Current rule:
 - if two shared blocks are adjacent by position, concatenate them
 - if a user-provided CSV is missing a target, derive the missing target from the config file and write a completed CSV copy
 
-A helper is provided in `../utils/`:
+A helper is provided in `utils/` (inside the GoT-Multi-ML repository it is one level up, in `../utils/`):
 
 ```bash
-python ../utils/build_expected_sequence_csv.py \
+python utils/build_expected_sequence_csv.py \
   --output ./input/expected_sequence.csv \
   /path/to/configs/TARGET1.config \
   /path/to/configs/TARGET2.config
